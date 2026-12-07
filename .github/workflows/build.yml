@@ -1,0 +1,91 @@
+name: Build LeHD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # Keystore dibaca dari repo secret bila tersedia.
+      # Bila secret belum dipasang, CI membuat keystore ephemeral supaya build
+      # tetap menghasilkan APK ter-sign yang bisa diinstall (tanda tangan akan
+      # berbeda antar build sampai secret keystore uji permanen dipasang).
+      - name: Siapkan keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/lehd-signing.p12"
+            {
+              echo "KEYSTORE_FILE=$RUNNER_TEMP/lehd-signing.p12"
+              echo "KEYSTORE_PASSWORD=$SECRET_STORE_PASS"
+              echo "KEY_ALIAS=${SECRET_KEY_ALIAS:-lehd}"
+              echo "KEY_PASSWORD=$SECRET_KEY_PASS"
+            } >> "$GITHUB_ENV"
+            echo "Memakai keystore dari repo secret."
+          else
+            keytool -genkeypair \
+              -keystore "$RUNNER_TEMP/lehd-signing.p12" \
+              -storetype PKCS12 \
+              -alias lehd \
+              -keyalg RSA -keysize 2048 -validity 9125 \
+              -storepass lehd-ci-ephemeral -keypass lehd-ci-ephemeral \
+              -dname "CN=LeHD CI, O=LeHD"
+            {
+              echo "KEYSTORE_FILE=$RUNNER_TEMP/lehd-signing.p12"
+              echo "KEYSTORE_PASSWORD=lehd-ci-ephemeral"
+              echo "KEY_ALIAS=lehd"
+              echo "KEY_PASSWORD=lehd-ci-ephemeral"
+            } >> "$GITHUB_ENV"
+            echo "::warning::Secret keystore belum dipasang, memakai keystore ephemeral CI."
+          fi
+
+      - name: Build release APK
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Siapkan nama APK rilis
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          echo "APK sumber: $APK"
+          cp "$APK" LeHD-0.1.0-test1.apk
+          ls -la LeHD-0.1.0-test1.apk
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LeHD-0.1.0-test1
+          path: LeHD-0.1.0-test1.apk
+
+      - name: Buat atau perbarui GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v0.1.0-test1 > /dev/null 2>&1; then
+            gh release upload v0.1.0-test1 LeHD-0.1.0-test1.apk --clobber
+          else
+            gh release create v0.1.0-test1 LeHD-0.1.0-test1.apk \
+              --title "LeHD 0.1.0-test1" \
+              --notes "Build uji pertama LeHD (upscale iLoveIMG 2x/4x, simpan otomatis ke Pictures/LevHD)."
+          fi
